@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 Trava da carga diária: o workflow tem 3 horários agendados por dia (o
-agendador do GitHub atrasa e às vezes descarta disparos). Só a PRIMEIRA
-carga diária do dia (horário de Brasília) roda; as outras saem sem fazer nada.
+agendador do GitHub atrasa e às vezes descarta disparos). Uma carga diária
+por dia (horário de Brasília): os disparos seguintes saem sem fazer nada se já
+houver carga do dia CONCLUÍDA COM SUCESSO ou em andamento. Se a anterior
+FALHOU (ex.: Google/API fora do ar, token recusado), o próximo horário tenta de
+novo — a gravação não duplica linhas.
 Execuções manuais de reprocessamento (com data/etapas) não contam.
 Escreve pular=true|false em $GITHUB_OUTPUT.
 """
@@ -30,10 +33,15 @@ try:
         x for x in runs
         if x["id"] != run_id and x["id"] < run_id
         and x.get("display_title") == "carga diária"
-        and x.get("conclusion") not in ("cancelled",)
     ]
-    pular = bool(anteriores)
-    print(f"Cargas diárias anteriores hoje ({hoje}): {len(anteriores)}")
+    ok = [x for x in anteriores
+          if x.get("status") != "completed" or x.get("conclusion") == "success"]
+    falhas = len(anteriores) - len(ok)
+    pular = bool(ok)
+    print(f"Cargas diárias anteriores hoje ({hoje}): {len(ok)} com sucesso/em andamento, "
+          f"{falhas} com falha/cancelada")
+    if falhas and not ok:
+        print("A carga anterior de hoje falhou: tentando de novo")
 except Exception as exc:  # na dúvida, roda
     print(f"Não consegui consultar execuções anteriores ({exc}); seguindo com a carga")
 
