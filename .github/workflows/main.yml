@@ -1,5 +1,6 @@
 name: cda_offline_skf
-run-name: "${{ (inputs.data_referencia != '' || inputs.data_inicio != '' || inputs.etapas != '') && 'reprocessamento' || 'carga diária' }}"
+# "reprocessamento AAAA-MM-DD" (só a data, todas as etapas) conta como dia carregado na recuperação automática
+run-name: "${{ (inputs.data_referencia != '' && inputs.data_inicio == '' && inputs.etapas == '') && format('reprocessamento {0}', inputs.data_referencia) || ((inputs.data_referencia != '' || inputs.data_inicio != '' || inputs.etapas != '') && 'reprocessamento' || 'carga diária') }}"
 
 on:
   schedule:
@@ -46,7 +47,7 @@ jobs:
       - name: Checkout do repositório
         uses: actions/checkout@v5
 
-      - name: Trava (já rodou hoje?)
+      - name: Trava (já rodou hoje? algum dia ficou sem carga?)
         id: trava
         if: github.event_name == 'schedule'
         env:
@@ -54,14 +55,14 @@ jobs:
         run: python .github/ja_rodou_hoje.py
 
       - name: Configurar Python
-        if: steps.trava.outputs.pular != 'true'
+        if: steps.trava.outputs.pular != 'true' || steps.trava.outputs.recuperar != ''
         uses: actions/setup-python@v6
         with:
           python-version: '3.13'
           cache: pip
 
       - name: Instalar dependências
-        if: steps.trava.outputs.pular != 'true'
+        if: steps.trava.outputs.pular != 'true' || steps.trava.outputs.recuperar != ''
         run: pip install -r requirements.txt
 
       - name: Executar script
@@ -75,6 +76,21 @@ jobs:
           DATA_INICIO: ${{ inputs.data_inicio }}
           DATA_FIM: ${{ inputs.data_fim }}
           ETAPAS: ${{ inputs.etapas }}
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          PYTHONUNBUFFERED: '1'
+        run: python cda_offline_skf.py
+
+      # Dia anterior que ficou sem carga (ver .github/ja_rodou_hoje.py). Roda mesmo
+      # se a carga de hoje falhar ou tiver sido pulada; um dia por execução.
+      - name: Recuperar dia ${{ steps.trava.outputs.recuperar }}
+        if: ${{ !cancelled() && steps.trava.outputs.recuperar != '' }}
+        env:
+          GOOGLE_SERVICE_ACCOUNT: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
+          SKF_KEY: ${{ secrets.SKF_KEY }}
+          SKF_SHORTNAMES: ${{ secrets.SKF_SHORTNAMES }}
+          SKF_URL: ${{ secrets.SKF_URL }}
+          DATA_REFERENCIA: ${{ steps.trava.outputs.recuperar }}
+          ETAPAS: ''
           APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
           PYTHONUNBUFFERED: '1'
         run: python cda_offline_skf.py
