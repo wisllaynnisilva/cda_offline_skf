@@ -8,6 +8,9 @@ Etapas (isoladas; a falha de uma não derruba as independentes):
   lastcondition, conditions (D-1, incremental), workorders.
 """
 
+import threading
+import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
@@ -26,6 +29,17 @@ SHORTNAMES = env_json("SKF_SHORTNAMES")   # {"ubu": "...", "germano": "..."}
 BASE_URL = env_obrigatoria("SKF_URL").rstrip("/")
 HEADERS = {"x-api-key": API_KEY, "Content-Type": "application/json"}
 WORKERS = 8
+
+# Trava contra API fora do ar (ex.: HTTP 500 em todos os ativos de uma origem).
+# Sem ela, cada ativo gasta ~2 min em tentativas e a carga estoura os 150 min.
+LIMITE_FALHAS_SEGUIDAS = 10          # falhas seguidas numa origem -> desiste dela na etapa
+PRAZO_ETAPA_MIN = {                  # tempo máximo por etapa por ativo (normal: < 10 min)
+    "lastmeasurement": 25,
+    "measurements": 40,
+    "lastcondition": 25,
+    "conditions": 40,
+}
+FALHAS_PARCIAIS = {}                 # etapa -> motivo; vira FALHA no resumo (job vermelho)
 
 PLANILHAS = {
     "assets": "1W5S8o-sgZch0HpJC052O_TAkFzaz_BVrRC82j4ClsKQ",
@@ -132,11 +146,20 @@ def por_origem(func):
     return df
 
 
-def por_ativo(func, df_assets, tolerancia=0.05):
+def por_ativo(func, df_assets, etapa, parcial_ok=False, tolerancia=0.05):
     """
     Executa func(shortname, origem, asset_id) para cada ativo ativo, em paralelo.
-    Falhas isoladas são toleradas até `tolerancia`; acima disso a etapa aborta
-    (para não gravar dados incompletos).
+
+    Trava por origem: após LIMITE_FALHAS_SEGUIDAS falhas seguidas numa origem,
+    ou se o prazo da etapa (PRAZO_ETAPA_MIN) acabar, os ativos restantes dessa
+    origem são pulados na hora (sem novas tentativas).
+
+    Uma origem com falhas acima de `tolerancia` (ou que acionou a trava) é
+    descartada:
+      - parcial_ok=True (tabelas incrementais: measurements, conditions):
+        grava só as origens boas e registra FALHA parcial no resumo;
+      - parcial_ok=False (tabelas que são sobrescritas inteiras): aborta a
+        etapa, para não apagar as linhas da origem que falhou.
     """
     ativos = df_assets[
         df_assets["assetStatus"].notna() & (df_assets["assetStatus"].astype(str) != "None")
@@ -146,25 +169,65 @@ def por_ativo(func, df_assets, tolerancia=0.05):
         for o, a in zip(ativos["origem"], pd.to_numeric(ativos["assetId"], errors="coerce"))
         if pd.notna(a) and o in SHORTNAMES
     ]
+    prazo_min = PRAZO_ETAPA_MIN.get(etapa, 40)
+    prazo = time.time() + prazo_min * 60
+    lock = threading.Lock()
+    seguidas = Counter()
+    desistiu = {}   # origem -> motivo
     falhas = []
 
+    def desistir(origem, motivo):
+        with lock:
+            if origem not in desistiu:
+                desistiu[origem] = motivo
+                log.error("[%s] TRAVA: desistindo da origem %s — %s", etapa, origem, motivo)
+
     def seguro(t):
+        _, origem, asset_id = t
+        if origem not in desistiu and time.time() > prazo:
+            desistir(origem, f"prazo de {prazo_min} min da etapa esgotado")
+        if origem in desistiu:
+            falhas.append(t)
+            return []
         try:
-            return func(*t)
+            dados = func(*t)
         except Exception as exc:  # noqa: BLE001
             falhas.append(t)
-            log.error("Falha asset=%s origem=%s: %s", t[2], t[1], exc)
+            log.error("Falha asset=%s origem=%s: %s", asset_id, origem, exc)
+            with lock:
+                seguidas[origem] += 1
+                n = seguidas[origem]
+            if n >= LIMITE_FALHAS_SEGUIDAS:
+                desistir(origem, f"{n} falhas seguidas (última: {exc})")
             return []
+        with lock:
+            seguidas[origem] = 0
+        return dados
 
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         partes = list(pool.map(seguro, tarefas))
 
-    if tarefas and len(falhas) / len(tarefas) > tolerancia:
-        raise RuntimeError(f"{len(falhas)}/{len(tarefas)} ativos falharam — etapa abortada")
+    total = Counter(t[1] for t in tarefas)
+    ruins = Counter(t[1] for t in falhas)
+    for origem, n in total.items():
+        if origem not in desistiu and ruins[origem] / n > tolerancia:
+            desistiu[origem] = f"{ruins[origem]}/{n} ativos falharam"
+    if desistiu:
+        resumo = "; ".join(f"{o}: {m}" for o, m in desistiu.items())
+        if not parcial_ok or len(desistiu) == len(total):
+            raise RuntimeError(f"etapa abortada — {resumo}")
+        FALHAS_PARCIAIS[etapa] = f"gravada SEM a(s) origem(ns) {', '.join(desistiu)} — {resumo}"
+        log.error("[%s] %s", etapa, FALHAS_PARCIAIS[etapa])
     if falhas:
-        log.warning("%d/%d ativos falharam (dentro da tolerância)", len(falhas), len(tarefas))
+        log.warning("%d/%d ativos falharam", len(falhas), len(tarefas))
 
-    df = pd.DataFrame([item for parte in partes for item in parte])
+    dados = [
+        item
+        for t, parte in zip(tarefas, partes)
+        if t[1] not in desistiu
+        for item in parte
+    ]
+    df = pd.DataFrame(dados)
     log.info("Total de registros: %d (%d ativos consultados)", len(df), len(tarefas))
     return df
 
@@ -230,7 +293,7 @@ def _last_measurement(shortname, origem, asset_id):
 
 
 def etapa_lastmeasurement(df_assets):
-    df = por_ativo(_last_measurement, df_assets)
+    df = por_ativo(_last_measurement, df_assets, "lastmeasurement")
     df = converter_datas(df, ["collectedDate"])
     gravar_aba(PLANILHAS["lastmeasurement"], df, "lastmeasurement")
     return df
@@ -254,7 +317,7 @@ def etapa_measurements(df_assets):
             item["assetId"] = asset_id
         return dados
 
-    df = por_ativo(buscar, df_assets)
+    df = por_ativo(buscar, df_assets, "measurements", parcial_ok=True)
     if df.empty:
         log.warning("Sem medições no período")
         return df
@@ -282,7 +345,7 @@ def _last_condition(shortname, origem, asset_id):
 
 
 def etapa_lastcondition(df_assets):
-    df = por_ativo(_last_condition, df_assets)
+    df = por_ativo(_last_condition, df_assets, "lastcondition")
     if df.empty:
         log.warning("Sem last condition")
         return df
@@ -304,7 +367,7 @@ def etapa_conditions(df_assets):
             item["assetId"] = asset_id
         return dados
 
-    df = por_ativo(buscar, df_assets)
+    df = por_ativo(buscar, df_assets, "conditions", parcial_ok=True)
     if df.empty:
         log.warning("Sem conditions no período")
         return df
@@ -355,5 +418,11 @@ if __name__ == "__main__":
     p.etapa("measurements", lambda: etapa_measurements(df_assets), depende_de=dep)
     p.etapa("lastcondition", lambda: etapa_lastcondition(df_assets), depende_de=dep)
     p.etapa("conditions", lambda: etapa_conditions(df_assets), depende_de=dep)
+
+    # etapas gravadas sem alguma origem: aparecem como FALHA e o job fica
+    # vermelho, para a trava do agendamento tentar de novo no próximo horário
+    for nome, motivo in FALHAS_PARCIAIS.items():
+        p.resultados.pop(nome, None)
+        p.falhas[nome] = motivo
 
     p.finalizar()
